@@ -10,7 +10,7 @@
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
-          导出{{ meta.name }}清单
+          交接下载
         </button>
       </div>
     </header>
@@ -28,7 +28,7 @@
       </span>
     </p>
 
-    <form class="filter-bar" @submit.prevent="reload">
+    <form class="filter-bar" @submit.prevent="applyQuery">
       <label v-for="field in filterFields" :key="field" class="filter-item">
         <span>{{ field }}</span>
         <input v-model="filters[field]" :data-testid="`filter-${field}`" :placeholder="`按${field}检索`" />
@@ -70,6 +70,16 @@
       </tbody>
     </table></div>
 
+    <div class="pagination" data-testid="pagination">
+      <button class="btn ghost" data-testid="prev-page" type="button" :disabled="page <= 1" @click="goPage(page - 1)">
+        上一页
+      </button>
+      <span data-testid="page-info">第 {{ page }} / {{ totalPages }} 页</span>
+      <button class="btn ghost" data-testid="next-page" type="button" :disabled="page >= totalPages" @click="goPage(page + 1)">
+        下一页
+      </button>
+    </div>
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
@@ -88,6 +98,7 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
+      <span v-if="noticeMessage" class="notice-text" data-testid="handover-notice">{{ noticeMessage }}</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
     </footer>
   </section>
@@ -97,11 +108,13 @@
 import { computed, onMounted, ref } from 'vue'
 
 import {
+  PAGE_SIZE,
   createEntry,
-  downloadEntries,
+  downloadHandover,
   listEntries,
   moduleMeta,
   runAction as applyAction,
+  summarizeEntries,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
 
@@ -109,36 +122,55 @@ const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
+const page = ref(1)
 const errorMessage = ref('')
+const noticeMessage = ref('')
+// 输入框里的实时条件（可能还没提交查询）
 const filters = ref<Record<string, string>>({})
+// 值班员核过的查询范围：只有点「查询」/「重置条件」才会更新，列表和交接下载都用这份。
+const appliedFilters = ref<Record<string, string>>({})
+const statusCounts = ref<Record<string, number>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
+  { label: meta.metrics[1], value: statusCounts.value[meta.statuses[1]] ?? 0 },
   {
     label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
+    value: statusCounts.value[meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1]] ?? 0,
   },
 ])
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
     status,
-    count: rows.value.filter((row) => String(row.status) === status).length,
+    count: statusCounts.value[status] ?? 0,
   })),
 )
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 
 function resetFilters() {
   filters.value = {}
+  appliedFilters.value = {}
+  page.value = 1
+  void reload()
+}
+
+function applyQuery() {
+  // 提交查询：把输入框条件固化成「已核过的范围」，列表与交接下载都以它为准。
+  appliedFilters.value = { ...filters.value }
+  page.value = 1
   void reload()
 }
 
 async function exportRows() {
   errorMessage.value = ''
+  noticeMessage.value = ''
   try {
-    await downloadEntries(meta.key, filters.value)
+    // 交接下载只能交付值班员核过的查询范围，输入框里没提交的改动不带出去。
+    const result = await downloadHandover(meta.key, appliedFilters.value)
+    noticeMessage.value = `交接单 ${result.handover.id} 已生成并下载（${result.handover.items.length} 条），接班人可凭交接编号领取`
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '导出失败'
   }
@@ -176,15 +208,24 @@ async function runAction(action: string, row: EntryRow) {
   }
 }
 
+function goPage(target: number) {
+  if (target < 1 || target > totalPages.value) return
+  page.value = target
+  void reload()
+}
+
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
   errorMessage.value = ''
   try {
-    const payload = await listEntries(meta.key, filters.value)
+    const payload = await listEntries(meta.key, appliedFilters.value, page.value, PAGE_SIZE)
+    const summary = await summarizeEntries(meta.key, appliedFilters.value)
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
+    page.value = payload.page
+    statusCounts.value = summary.byStatus
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }

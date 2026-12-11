@@ -29,6 +29,15 @@ function readStorage(): Record<string, EntryRow[]> {
 
 let cache: Record<string, EntryRow[]> | null = null
 
+// 别的标签页写入 localStorage 时，丢掉本页的内存缓存，下次读取拿到最新数据。
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY) {
+      cache = null
+    }
+  })
+}
+
 export function allRows(): Record<string, EntryRow[]> {
   if (cache === null) {
     cache = readStorage()
@@ -38,6 +47,17 @@ export function allRows(): Record<string, EntryRow[]> {
 
 export function listRows(key: string): EntryRow[] {
   return allRows()[key] ?? []
+}
+
+/**
+ * 跨标签页场景下绕过内存缓存，直接重读 localStorage 里的最新值。
+ * 交接领取必须用这份，别的标签页刚撤回/变更的记录才能被看到。
+ */
+export function listRowsFresh(key: string): EntryRow[] {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    cache = readStorage()
+  }
+  return listRows(key)
 }
 
 export function saveRows(key: string, rows: EntryRow[]): void {
